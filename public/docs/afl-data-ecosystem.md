@@ -1024,7 +1024,9 @@ than nine games.
 ### AFLM Finals Labels
 
 Seasons before 2020 used `Qualifying` and `Elimination` Final. Seasons from 2020
-use `Finals Week 1`.
+through 2025 used `Finals Week 1`. From 2026, AFLM opens its finals with
+`Wildcard Finals`, then `Qualifying & Elimination Finals`, before `Semi Finals`,
+`Preliminary Finals`, and `Grand Final`.
 
 ### AFL Women's
 
@@ -1036,7 +1038,8 @@ VFL is a second-tier men's competition with AFLM-affiliated reserves and
 standalone clubs. Examples include Carlton, Collingwood, Box Hill Hawks, Casey
 Demons, and Werribee Tigers.
 
-The competition includes a `Wildcard` round before finals.
+Through 2025, the competition included a `Wildcard` round before finals. From
+2026, that round moved into the finals series as `Wildcard Finals`.
 
 ### VFLW
 
