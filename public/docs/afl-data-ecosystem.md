@@ -56,37 +56,41 @@ runtimes. Supported runtimes include Node.js, Bun, Deno, browsers, and
 Cloudflare Workers.
 
 ```bash
-bun add fitzroy
+bun add fitzroy effect
 ```
+
+Fitzroy 7 moves the library to Effect: every `fetch*` function returns an
+`Effect` instead of a `Promise`, so install `effect` alongside fitzroy and
+provide `FitzroyLive` to run it.
 
 ```typescript
-import { fetchMatches, fetchPlayerStats } from "fitzroy";
+import { Effect } from "effect";
+import { FitzroyLive, fetchMatches, fetchPlayerStats } from "fitzroy";
 
-// Current season completed matches from AFL API
-const results = await fetchMatches({
-  source: "afl-api",
-  season: 2026,
-  status: "Complete",
-});
-if (results.success) {
-  console.log(results.data.length, "matches");
-}
+const program = Effect.gen(function* () {
+  // Current season completed matches from AFL API
+  const matches = yield* fetchMatches({
+    source: "afl-api",
+    season: 2026,
+    status: "Complete",
+  });
+  console.log(matches.length, "matches");
 
-// Player stats for a specific round. Version 3 returns a partial-result
-// envelope: { stats, failedMatchIds }.
-const statsResult = await fetchPlayerStats({
-  source: "afl-api",
-  season: 2026,
-  round: 10,
+  // Player stats for a specific round. Version 3 returns a partial-result
+  // envelope: { stats, failedMatchIds }.
+  const { stats, failedMatchIds } = yield* fetchPlayerStats({
+    source: "afl-api",
+    season: 2026,
+    round: 10,
+  });
 });
-if (statsResult.success) {
-  const { stats, failedMatchIds } = statsResult.data;
-}
+
+await Effect.runPromise(program.pipe(Effect.provide(FitzroyLive)));
 ```
 
-Each call retrieves current data from an upstream source. The client requires no
-database or credentials. It supports AFL API, FootyWire, AFL Tables, Squiggle,
-and Fryzigg.
+Each call retrieves current data from an upstream source. Running the Effect
+requires no database or credentials of its own. It supports AFL API,
+FootyWire, AFL Tables, Squiggle, and Fryzigg.
 Pass `competition: "AFLM" | "AFLW" | "VFL" | "VFLW"` to scope to a specific
 competition (defaults to AFLM for sources that support multiple).
 
@@ -477,23 +481,28 @@ AFL-MCP rows contain values for all three fields.
 
 ### Error Handling
 
-fitzroy returns a `Result<T, E>` for fetch operations:
+As of v7, fitzroy returns an `Effect<T, SourceError, R>` for fetch operations
+instead of a `Promise<Result<T, E>>`. Provide `FitzroyLive` and run the effect
+at the edge of your program:
 
 ```typescript
-import { fetchMatches } from "fitzroy";
+import { Effect } from "effect";
+import { FitzroyLive, fetchMatches } from "fitzroy";
 
-const result = await fetchMatches({ source: "afl-api", season: 2026 });
-if (!result.success) {
-  console.error("fetch failed:", result.error.message);
-} else {
-  for (const match of result.data) {
-    // ...
-  }
-}
+const program = fetchMatches({ source: "afl-api", season: 2026 }).pipe(
+  Effect.catchTag("AflApiError", (error) => {
+    console.error("fetch failed:", error.message);
+    return Effect.succeed([]);
+  }),
+);
+
+const matches = await Effect.runPromise(program.pipe(Effect.provide(FitzroyLive)));
 ```
 
-Zod validates all external data. A failure `Result` contains the original Zod
-error details for an invalid API response.
+Every error is a `Schema.TaggedError` with a `_tag` field, so `Effect.catchTag`
+and `Match.tag` work directly. `effect/Schema` validates all external data;
+`fitzroy/schemas` exports Effect schemas (not Zod, removed in v7), and a
+decode failure carries the original schema error.
 
 Successful results can still be incomplete. Check `failedMatchIds`,
 `failedTeams`, or `failedRounds` before publishing derived data. Check squad
