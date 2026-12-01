@@ -500,7 +500,7 @@ const matches = await Effect.runPromise(program.pipe(Effect.provide(FitzroyLive)
 ```
 
 Every error is a `Schema.TaggedError` with a `_tag` field, so `Effect.catchTag`
-and `Match.tag` work directly. `effect/Schema` validates all external data;
+and `Match.tag` work directly. `effect/Schema` validates all external data.
 `fitzroy/schemas` exports Effect schemas (not Zod, removed in v7), and a
 decode failure carries the original schema error.
 
