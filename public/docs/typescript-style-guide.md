@@ -74,7 +74,7 @@ Configure these scripts in `package.json`:
     "check": "vp check",
     "typecheck": "tsc -p tsconfig.app.json && tsc -p tsconfig.node.json",
     "test": "vp test",
-    "deploy": "vp check && bun run typecheck && vp test && bun run alchemy.run.ts --deploy"
+    "deploy": "vp check && bun run typecheck && vp test && bunx alchemy deploy"
   },
   "overrides": {
     "vite": "npm:@voidzero-dev/vite-plus-core@1.4.0",
@@ -101,7 +101,7 @@ Run these commands to create a new project:
 mkdir project-name && cd project-name
 bun init -y
 bun add --exact effect drizzle-orm hono
-bun add --exact -d vite-plus vitest @effect/vitest typescript @oxlint/plugins @cloudflare/workers-types @types/bun drizzle-kit alchemy
+bun add --exact -d vite-plus vitest @effect/vitest typescript @oxlint/plugins @cloudflare/workers-types @types/bun drizzle-kit alchemy @alchemy.run/cloudflare
 npx skills add dmmulroy/anti-slop --skill install-anti-slop
 vp check
 ```
@@ -735,35 +735,40 @@ maintain manual `wrangler.toml` or `interface Env` definitions unless the
 Minimal-Worker Exception applies.
 
 ```typescript
-import alchemy from "alchemy";
-import { Ai, D1Database, VectorizeIndex, Worker } from "alchemy/cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Alchemy from "alchemy";
+import * as Effect from "effect/Effect";
 
-const app = await alchemy("afl-mcp");
-
-export const db = await D1Database("afl-db", {
-  name: "afl-mcp-db",
-  migrationsDir: "./migrations",
-});
-
-export const vectorIndex = await VectorizeIndex("afl-vectors", {
-  name: "afl-match-embeddings",
-  dimensions: 768,
-  metric: "cosine",
-});
-
-export const worker = await Worker("afl-worker", {
-  name: "afl-mcp",
-  entrypoint: "./src/worker.ts",
-  bindings: {
-    DB: db,
-    VECTORIZE: vectorIndex,
-    AI: Ai(),
+export default Alchemy.Stack(
+  "afl-mcp",
+  {
+    providers: Cloudflare.providers(),
+    state: Cloudflare.state(),
   },
-});
+  Effect.gen(function* () {
+    const db = yield* Cloudflare.D1.Database("afl-db", {
+      name: "afl-mcp-db",
+    });
 
-export type WorkerEnv = typeof worker.Env;
+    const vectorIndex = yield* Cloudflare.Vectorize.Index("afl-vectors", {
+      name: "afl-match-embeddings",
+      dimensions: 768,
+      metric: "cosine",
+    });
 
-await app.finalize();
+    const worker = yield* Cloudflare.Worker("afl-worker", {
+      name: "afl-mcp",
+      main: "./src/worker.ts",
+      bindings: {
+        DB: db,
+        VECTORIZE: vectorIndex,
+        AI: Cloudflare.AI.Binding(),
+      },
+    });
+
+    return { url: worker.url };
+  }),
+);
 ```
 
 ### Database Layer with Drizzle ORM
