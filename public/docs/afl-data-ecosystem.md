@@ -2,9 +2,9 @@
 
 Jack McPherson maintains this suite of TypeScript tools for Australian football
 data. The suite includes fitzroy, AFL-MCP, rds-js, tipper, and footyBot. The data
-covers AFL Men's, AFL Women's, VFL, and VFLW. All projects use strict TypeScript.
-Bun runs most projects; fitzroy builds with pnpm through Vite+ (`vp`). Cloudflare
-Workers runs the deployed services.
+covers AFL Men's, AFL Women's, VFL, and VFLW. All projects use strict
+TypeScript, and Bun runs most of them, though fitzroy builds with pnpm
+through Vite+ (`vp`). Cloudflare Workers runs the deployed services.
 
 ## Ecosystem Overview
 
@@ -40,7 +40,7 @@ rds-js (npm) -- used by fitzroy for parsing R data files
 Each Worker project deploys itself: Alchemy (`alchemy.run.ts`) defines the
 stack, and a GitOps workflow applies it on every merge to `main`. AFL-MCP,
 tipper, and footyBot (which also deploys `afl-watchdog`) all follow this
-pattern; `cloudflare-infra` no longer promotes these artefacts. AFL-MCP's
+pattern. `cloudflare-infra` no longer promotes these artefacts. AFL-MCP's
 own GitOps workflow applies its D1 migrations before deploying. Git is the
 source of truth.
 
@@ -379,9 +379,9 @@ The following sections describe the supported fitzroy interface and data sources
 | `fetchAwards`        | `AwardResult`         | Award rows with failed coaches rounds                                                                                                                                         |
 
 As of v3 the package root exports only this supported surface. Raw AFL
-API / Squiggle wire schemas (Effect Schema, Zod before 7.0.0) moved to the
-`fitzroy/schemas` subpath export, so upstream drift no longer forces a major
-release.
+API / Squiggle wire schemas moved to the `fitzroy/schemas` subpath export, so
+upstream drift no longer forces a major release. Fitzroy 7.0.0 switched these
+schemas from Zod to Effect Schema.
 
 The package also exports `resolveDefaultSeasonForCompetition(competition)`
 in v3.2 and later. This asynchronous function selects the current or most
@@ -485,7 +485,7 @@ AFL-MCP rows contain values for all three fields.
 ### Error Handling
 
 As of fitzroy 7.0.0, expected failures are `Schema.TaggedError` classes in
-the Effect error channel; the earlier `Result<T, E>` return type is gone.
+the Effect error channel. The earlier `Result<T, E>` return type is gone.
 Catch them with `Effect.catchTag`:
 
 ```typescript
@@ -792,8 +792,9 @@ becomes unavailable after three retries.
 `competitions`, `fromYear` and `toYear`, or one exact `competition` and
 `season`, plus `skipShouldRunNow`. Requests containing the retired `skipPav`
 fail validation. A range can cover no more than 30 years. From AFL-MCP
-6.1.0, both request forms accept `fixturesOnly`, and the upper bound extends
-to next year's upcoming season (the current Melbourne year plus one).
+6.1.0, both request forms accept `fixturesOnly`. The upper bound also
+extends to next year's upcoming season (the current Melbourne year plus
+one).
 
 `GET /mcp/health` reports staleness for monitoring. Release 3.4.0 also added the
 annual, dry-run-first `POST /mcp/admin/backfill-brownlow` operation and
@@ -956,11 +957,11 @@ consumes the rest of the ecosystem two ways:
   `https://afl.jackemcpherson.com/mcp`. It routes the question through the
   configured LLM. Production runs `LLM_PROVIDER="gemini"`, which selects
   Gemini 4 Hydrogen (`google/gemini-4-hydrogen`) through the Cloudflare
-  Workers AI binding, billed through Cloudflare with no provider key; the
+  Workers AI binding, billed through Cloudflare with no provider key. The
   same selection drives round-post editorials. `LLM_PROVIDER="anthropic"`
   (the default when the variable is unset) selects `claude-sonnet-5-5`, and
-  `LLM_PROVIDER="openai"` selects GPT-6 Luna (`openai/gpt-6-luna`) — both now
-  explicit rollback options.
+  `LLM_PROVIDER="openai"` selects GPT-6 Luna (`openai/gpt-6-luna`). Both are
+  now explicit rollback options.
   All LLM traffic is proxied through Cloudflare AI Gateway (and, for the
   Gemini and OpenAI providers, the Workers AI binding) with Authenticated
   Gateway enabled. A stored key bills Anthropic usage to Claude Console
