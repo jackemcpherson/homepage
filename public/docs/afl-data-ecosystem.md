@@ -2,8 +2,9 @@
 
 Jack McPherson maintains this suite of TypeScript tools for Australian football
 data. The suite includes fitzroy, AFL-MCP, rds-js, tipper, and footyBot. The data
-covers AFL Men's, AFL Women's, VFL, and VFLW. All projects use strict TypeScript
-and Bun. Cloudflare Workers runs the deployed services.
+covers AFL Men's, AFL Women's, VFL, and VFLW. All projects use strict TypeScript.
+Bun runs most projects; fitzroy builds with pnpm through Vite+ (`vp`). Cloudflare
+Workers runs the deployed services.
 
 ## Ecosystem Overview
 
@@ -36,14 +37,16 @@ rds-js (npm) -- used by fitzroy for parsing R data files
 | tipper   | private                  | Cloudflare Worker               | jackemcpherson/tipper     |
 | footyBot | private                  | Cloudflare Worker (Discord bot) | jackemcpherson/footyBot   |
 
-OpenTofu manages the Cloudflare resources in the `cloudflare-infra` repository.
-These resources include D1, Workers, KV, queues, and DNS. Git is the source of
-truth.
+Each Worker project deploys itself: Alchemy (`alchemy.run.ts`) defines the
+stack, and a GitOps workflow applies it on every merge to `main`. AFL-MCP,
+tipper, and footyBot (which also deploys `afl-watchdog`) all follow this
+pattern; `cloudflare-infra` no longer promotes these artefacts. AFL-MCP's
+own GitOps workflow applies its D1 migrations before deploying. Git is the
+source of truth.
 
-A gated pipeline applies plans, and a nightly job detects drift. The
-separate `afl-watchdog` Worker polls the AFL-MCP and footyBot health markers
-each hour. It alerts a Discord webhook when either marker becomes stale. Its
-source is in the footyBot repository under `workers/watchdog`.
+The separate `afl-watchdog` Worker polls the AFL-MCP and footyBot health
+markers each hour. It alerts a Discord webhook when either marker becomes
+stale. Its source is in the footyBot repository under `workers/watchdog`.
 
 ## Data Access: Start Here
 
@@ -59,29 +62,32 @@ Cloudflare Workers.
 bun add fitzroy
 ```
 
+Fitzroy 7.0.0 moves the library onto Effect: every `fetch*` function returns
+an `Effect` instead of a `Promise<Result>`, and callers provide `FitzroyLive`.
+
 ```typescript
-import { fetchMatches, fetchPlayerStats } from "fitzroy";
+import { Effect } from "effect";
+import { FitzroyLive, fetchMatches, fetchPlayerStats } from "fitzroy";
 
 // Current season completed matches from AFL API
-const results = await fetchMatches({
-  source: "afl-api",
-  season: 2026,
-  status: "Complete",
-});
-if (results.success) {
-  console.log(results.data.length, "matches");
-}
+const matches = await Effect.runPromise(
+  fetchMatches({
+    source: "afl-api",
+    season: 2026,
+    status: "Complete",
+  }).pipe(Effect.provide(FitzroyLive)),
+);
+console.log(matches.length, "matches");
 
 // Player stats for a specific round. Version 3 returns a partial-result
 // envelope: { stats, failedMatchIds }.
-const statsResult = await fetchPlayerStats({
-  source: "afl-api",
-  season: 2026,
-  round: 10,
-});
-if (statsResult.success) {
-  const { stats, failedMatchIds } = statsResult.data;
-}
+const { stats, failedMatchIds } = await Effect.runPromise(
+  fetchPlayerStats({
+    source: "afl-api",
+    season: 2026,
+    round: 10,
+  }).pipe(Effect.provide(FitzroyLive)),
+);
 ```
 
 Each call retrieves current data from an upstream source. The client requires no
@@ -373,8 +379,9 @@ The following sections describe the supported fitzroy interface and data sources
 | `fetchAwards`        | `AwardResult`         | Award rows with failed coaches rounds                                                                                                                                         |
 
 As of v3 the package root exports only this supported surface. Raw AFL
-API / Squiggle wire schemas (Zod) moved to the `fitzroy/schemas` subpath
-export, so upstream drift no longer forces a major release.
+API / Squiggle wire schemas (Effect Schema, Zod before 7.0.0) moved to the
+`fitzroy/schemas` subpath export, so upstream drift no longer forces a major
+release.
 
 The package also exports `resolveDefaultSeasonForCompetition(competition)`
 in v3.2 and later. This asynchronous function selects the current or most
@@ -477,23 +484,28 @@ AFL-MCP rows contain values for all three fields.
 
 ### Error Handling
 
-fitzroy returns a `Result<T, E>` for fetch operations:
+As of fitzroy 7.0.0, expected failures are `Schema.TaggedError` classes in
+the Effect error channel; the earlier `Result<T, E>` return type is gone.
+Catch them with `Effect.catchTag`:
 
 ```typescript
-import { fetchMatches } from "fitzroy";
+import { Effect } from "effect";
+import { FitzroyLive, fetchMatches } from "fitzroy";
 
-const result = await fetchMatches({ source: "afl-api", season: 2026 });
-if (!result.success) {
-  console.error("fetch failed:", result.error.message);
-} else {
-  for (const match of result.data) {
-    // ...
-  }
+const program = fetchMatches({ source: "afl-api", season: 2026 }).pipe(
+  Effect.catchTag("OutOfRangeError", (error) => {
+    console.error("fetch failed:", error.message);
+    return Effect.succeed([]);
+  }),
+);
+const matches = await Effect.runPromise(program.pipe(Effect.provide(FitzroyLive)));
+for (const match of matches) {
+  // ...
 }
 ```
 
-Zod validates all external data. A failure `Result` contains the original Zod
-error details for an invalid API response.
+Effect Schema validates all external data. A tagged error carries the
+original schema-decode details for an invalid API response.
 
 Successful results can still be incomplete. Check `failedMatchIds`,
 `failedTeams`, or `failedRounds` before publishing derived data. Check squad
@@ -779,7 +791,9 @@ becomes unavailable after three retries.
 `POST /mcp/admin/backfill` exposes the backfill operation. It accepts either
 `competitions`, `fromYear` and `toYear`, or one exact `competition` and
 `season`, plus `skipShouldRunNow`. Requests containing the retired `skipPav`
-fail validation. A range can cover no more than 30 years.
+fail validation. A range can cover no more than 30 years. From AFL-MCP
+6.1.0, both request forms accept `fixturesOnly`, and the upper bound extends
+to next year's upcoming season (the current Melbourne year plus one).
 
 `GET /mcp/health` reports staleness for monitoring. Release 3.4.0 also added the
 annual, dry-run-first `POST /mcp/admin/backfill-brownlow` operation and
@@ -940,16 +954,18 @@ consumes the rest of the ecosystem two ways:
 
 - The `/ask <question>` command uses a manual MCP tool-use loop against
   `https://afl.jackemcpherson.com/mcp`. It routes the question through the
-  configured LLM. Production runs `LLM_PROVIDER="anthropic"`, which selects
-  `claude-sonnet-5-5`. An unset `LLM_PROVIDER` does the same.
-  `LLM_PROVIDER="openai"` selects GPT-6 Luna (`openai/gpt-6-luna`) and
-  `LLM_PROVIDER="gemini"` selects `google/gemini-3-flash`, both through the
-  Cloudflare Workers AI binding, as explicit rollback options.
+  configured LLM. Production runs `LLM_PROVIDER="gemini"`, which selects
+  Gemini 4 Hydrogen (`google/gemini-4-hydrogen`) through the Cloudflare
+  Workers AI binding, billed through Cloudflare with no provider key; the
+  same selection drives round-post editorials. `LLM_PROVIDER="anthropic"`
+  (the default when the variable is unset) selects `claude-sonnet-5-5`, and
+  `LLM_PROVIDER="openai"` selects GPT-6 Luna (`openai/gpt-6-luna`) — both now
+  explicit rollback options.
   All LLM traffic is proxied through Cloudflare AI Gateway (and, for the
-  OpenAI and Gemini providers, the Workers AI binding) with Authenticated
+  Gemini and OpenAI providers, the Workers AI binding) with Authenticated
   Gateway enabled. A stored key bills Anthropic usage to Claude Console
   credits, and Unified Billing covers the other providers. A `/help` command
-  posts usage examples.
+  posts usage examples and no longer names a model.
 - One per-minute cron starts durable Cloudflare Workflows.
   - One Live Match-Day Workflow polls the competitions in the day's fixture
     with round-scoped fetches. It posts QT, HT, 3QT, and FT scoreboards in
