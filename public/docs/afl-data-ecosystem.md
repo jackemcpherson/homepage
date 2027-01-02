@@ -3,8 +3,8 @@
 Jack McPherson maintains this suite of TypeScript tools for Australian football
 data. The suite includes fitzroy, AFL-MCP, rds-js, tipper, and footyBot. The data
 covers AFL Men's, AFL Women's, VFL, and VFLW. All projects use strict
-TypeScript, and Bun runs most of them, though fitzroy builds with pnpm
-through Vite+ (`vp`). Cloudflare Workers runs the deployed services.
+TypeScript. They use Bun, except fitzroy, which uses pnpm. Cloudflare Workers
+runs the deployed services.
 
 ## Ecosystem Overview
 
@@ -37,12 +37,13 @@ rds-js (npm) -- used by fitzroy for parsing R data files
 | tipper   | private                  | Cloudflare Worker               | jackemcpherson/tipper     |
 | footyBot | private                  | Cloudflare Worker (Discord bot) | jackemcpherson/footyBot   |
 
-Each Worker project deploys itself: Alchemy (`alchemy.run.ts`) defines the
-stack, and a GitOps workflow applies it on every merge to `main`. AFL-MCP,
-tipper, and footyBot (which also deploys `afl-watchdog`) all follow this
-pattern. `cloudflare-infra` no longer promotes these artefacts. AFL-MCP's
-own GitOps workflow applies its D1 migrations before deploying. Git is the
-source of truth.
+Each Worker repository deploys itself. Its `alchemy.run.ts` file defines the
+stack with [Alchemy](https://alchemy.run), and a workflow applies that stack on
+every merge to `main`. AFL-MCP applies its D1 migrations first.
+
+The `cloudflare-infra` repository also uses Alchemy. It keeps what the Workers
+share: the `afl-stats` database, the `STATE` store, and the DNS records. Git is
+the source of truth. A nightly job in that repository detects drift.
 
 The separate `afl-watchdog` Worker polls the AFL-MCP and footyBot health
 markers each hour. It alerts a Discord webhook when either marker becomes
@@ -59,35 +60,42 @@ runtimes. Supported runtimes include Node.js, Bun, Deno, browsers, and
 Cloudflare Workers.
 
 ```bash
-bun add fitzroy
+bun add fitzroy effect
 ```
 
-Fitzroy 7.0.0 moves the library onto Effect: every `fetch*` function returns
-an `Effect` instead of a `Promise<Result>`, and callers provide `FitzroyLive`.
+From fitzroy 7.0.0, every `fetch*` function returns an
+[Effect](https://effect.website) instead of a `Promise`. Effect 4 is a peer
+dependency. Compose the calls in one program, then provide `FitzroyLive` once
+where you run it:
 
 ```typescript
 import { Effect } from "effect";
 import { FitzroyLive, fetchMatches, fetchPlayerStats } from "fitzroy";
 
-// Current season completed matches from AFL API
-const matches = await Effect.runPromise(
-  fetchMatches({
+const program = Effect.gen(function* () {
+  // Completed matches for one season from the AFL API
+  const matches = yield* fetchMatches({
     source: "afl-api",
     season: 2026,
     status: "Complete",
-  }).pipe(Effect.provide(FitzroyLive)),
-);
-console.log(matches.length, "matches");
+  });
 
-// Player stats for a specific round. Version 3 returns a partial-result
-// envelope: { stats, failedMatchIds }.
-const { stats, failedMatchIds } = await Effect.runPromise(
-  fetchPlayerStats({
+  // Player stats for one round. Check failedMatchIds: a failed match does not
+  // fail the whole request.
+  const { stats, failedMatchIds } = yield* fetchPlayerStats({
     source: "afl-api",
     season: 2026,
     round: 10,
-  }).pipe(Effect.provide(FitzroyLive)),
+  });
+
+  return { matches, stats, failedMatchIds };
+});
+
+const { matches, stats, failedMatchIds } = await Effect.runPromise(
+  program.pipe(Effect.provide(FitzroyLive)),
 );
+console.log(matches.length, "matches,", stats.length, "player rows");
+console.log(failedMatchIds.length, "matches without stats");
 ```
 
 Each call retrieves current data from an upstream source. The client requires no
@@ -145,7 +153,8 @@ function or a single `async () => { ... }` function, optionally inside a
 Markdown fence. Code that returns nothing gets a clear error.
 
 Sandbox constraints: no network, no npm, a 30-second timeout, no write or
-DDL statements, and 60 requests per minute per IP.
+DDL statements, and 60 requests per minute per IP. Bind values with `?`. From
+AFL-MCP 6.1.2, the sandbox rejects named variables such as `:year`.
 
 From AFL-MCP 5.0.0, output from `console.log`, `info`, `warn`, `error` and
 `debug` comes back after the result or error in a separate
@@ -254,13 +263,14 @@ integrity, and 24-hour degradation
 diagnostics without exposing raw errors or identifiers. Brownlow ingestion,
 cron, and manual sync share the same ten-minute operation lease, so they cannot
 overlap.
-All public endpoints are rate-limited to 60 requests/minute per IP.
+The `/mcp`, `/mcp/health` and `/health` endpoints share a limit of 60 requests
+per minute per IP. Admin routes need the bearer token and have no rate limit.
 
 ## Explicit Seasons and Reviewed Remediation
 
 Fitzroy 6.0.0 introduces canonical season keys. Production now runs AFL-MCP 4
-or later, Tipper 4 and
-footyBot 0.12 with compatible readers. Ordinary seasons use keys
+or later, Tipper 4 or later, and
+footyBot 0.12 or later, with compatible readers. Ordinary seasons use keys
 such as `2026`. AFLW
 season six uses `2022-S6` and season seven uses `2022-S7`. Competition remains a
 separate selector.
@@ -311,9 +321,10 @@ derived season values null. Cancelled and live matches do not contribute.
 Each pass rebuilds at most 20 queued seasons. Remaining derived work retains
 the public write marker until explicit recovery finishes it.
 
-The Bears repair preview includes exact match IDs and a digest. Apply requires
-that digest, and interrupted repairs resume with their matching operation
-marker. Coaching imports follow the Bears repair.
+`POST /mcp/admin/reconcile-bears` previews the Bears repair with exact match IDs
+and a digest. Apply requires that digest, and interrupted repairs resume with
+their matching operation marker. Coaching imports use
+`POST /mcp/admin/backfill-coaches` and follow the Bears repair.
 
 Native readers check `public_input_revision` before and after reading inputs,
 and reject active or stale write markers. Transactional repairs verify lease
@@ -369,22 +380,27 @@ The following sections describe the supported fitzroy interface and data sources
 | Function             | Returns               | Description                                                                                                                                                                   |
 | -------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `fetchMatches`       | `Match[]`             | Match data with optional `status` filter (Upcoming, Live, Complete, Postponed, Cancelled). Replaces v1's separate `fetchMatchResults` + `fetchFixture`.                       |
+| `fetchMatchCoaches`  | `MatchCoachesResult`  | Credited AFLM coaches from 1990, with page completeness                                                                                                                       |
 | `fetchPlayerStats`   | `SeasonPlayerStats`   | ~70 per-match statistics per player, wrapped in a `{ stats, failedMatchIds }` envelope: season-wide scrapes surface per-match failures instead of silently dropping them (v3) |
 | `fetchLadder`        | `Ladder`              | Standings with wins, losses, percentage                                                                                                                                       |
-| `fetchLineup`        | `Lineup`              | Named squads for a round                                                                                                                                                      |
+| `fetchLineup`        | `Lineup[]`            | Named squads for a round                                                                                                                                                      |
 | `fetchSquad`         | `Squad`               | Team roster with `season` or `all-time` scope                                                                                                                                 |
 | `fetchTeams`         | `Team[]`              | All teams in a competition                                                                                                                                                    |
 | `fetchTeamStats`     | `TeamStatsEntry[]`    | Aggregated team-level statistics                                                                                                                                              |
 | `fetchPlayerDetails` | `PlayerDetailsResult` | Player rows with failed team names and squad scope                                                                                                                            |
 | `fetchAwards`        | `AwardResult`         | Award rows with failed coaches rounds                                                                                                                                         |
+| `fetchSeasons`       | `CompetitionSeason[]` | Canonical season keys for a competition code                                                                                                                                  |
 
-As of v3 the package root exports only this supported surface. Raw AFL
-API / Squiggle wire schemas moved to the `fitzroy/schemas` subpath export, so
-upstream drift no longer forces a major release. Fitzroy 7.0.0 switched these
-schemas from Zod to Effect Schema.
+Each function returns an `Effect`. The table shows the value that it succeeds
+with. The package root also exports the error classes, the source services, and
+an Effect schema for each domain model, such as `MatchSchema`.
+
+Raw AFL API and Squiggle wire schemas live in the `fitzroy/schemas` subpath
+export, so upstream drift does not force a major release. From fitzroy 7.0.0,
+these are Effect schemas instead of Zod schemas.
 
 The package also exports `resolveDefaultSeasonForCompetition(competition)`
-in v3.2 and later. This asynchronous function selects the current or most
+in v3.2 and later. It returns an `Effect` that selects the current or most
 recent season from the AFL round schedule. Version 3.4 adds the pure
 `roundLabel()`, `roundAbbreviation()`, and `roundTypeLabel()` helpers. They
 derive R-fitzRoy-style round labels from `Match` fields.
@@ -396,12 +412,12 @@ Team statistics accept `competition` and use `gamesPlayed: number | null`.
 
 ### Common Parameters
 
-All fetch functions accept a query object with these common parameters:
+Most fetch functions accept a query object with these common parameters:
 
 | Parameter     | Type              | Values or Purpose                                                        |
 | ------------- | ----------------- | ------------------------------------------------------------------------ |
 | `source`      | `DataSource`      | `"afl-api"`, `"footywire"`, `"afl-tables"`, `"squiggle"`, or `"fryzigg"` |
-| `season`      | `number`          | Season year, such as 2026                                                |
+| `season`      | `SeasonSelector`  | Season year such as `2026`, or a key such as `"2022-S7"`                 |
 | `round`       | `number`          | Optional round number                                                    |
 | `competition` | `CompetitionCode` | Optional `"AFLM"`, `"AFLW"`, `"VFL"`, or `"VFLW"`                        |
 | `team`        | `string`          | Optional team name with fuzzy matching                                   |
@@ -415,7 +431,7 @@ All fetch functions accept a query object with these common parameters:
 | `afl-tables`  | AFLM 1897-present (player/team stats 1965+) | Historical records                              |
 | `squiggle`    | AFLM 2012-present                           | Prediction data, third-party analysis           |
 | `fryzigg`     | AFLM 2012-2025, AFLW 2017-2022              | Advanced player statistics (RDS format)         |
-| `afl-coaches` | AFLM coaches votes                          | AFLCA Champion Player votes (via `fetchAwards`) |
+| `afl-coaches` | AFLM 2006+, AFLW 2018+                      | AFLCA Champion Player votes (via `fetchAwards`) |
 
 Only `afl-api` covers VFL and VFLW. The fryzigg RDS dumps are snapshots. The
 AFLM dump has no updates after September 2025. The AFLW dump has no updates
@@ -427,6 +443,7 @@ after January 2022. Fitzroy deliberately caps coverage at those seasons.
 interface Match {
   matchId: string;
   season: number;
+  seasonKey?: string;           // "2026", or "2022-S7" for AFLW season seven
   competition: CompetitionCode; // "AFLM" | "AFLW" | "VFL" | "VFLW"
   roundNumber: number;
   roundType: "HomeAndAway" | "Finals";
@@ -484,28 +501,28 @@ AFL-MCP rows contain values for all three fields.
 
 ### Error Handling
 
-As of fitzroy 7.0.0, expected failures are `Schema.TaggedError` classes in
-the Effect error channel. The earlier `Result<T, E>` return type is gone.
-Catch them with `Effect.catchTag`:
+From fitzroy 7.0.0, an expected failure is a tagged error in the Effect error
+channel. The `Result<T, E>` return type is gone. Handle one kind of failure with
+`Effect.catchTag`:
 
 ```typescript
 import { Effect } from "effect";
 import { FitzroyLive, fetchMatches } from "fitzroy";
 
 const program = fetchMatches({ source: "afl-api", season: 2026 }).pipe(
-  Effect.catchTag("OutOfRangeError", (error) => {
-    console.error("fetch failed:", error.message);
+  Effect.catchTag("AflApiError", (error) => {
+    console.error("AFL API failed:", error.message);
     return Effect.succeed([]);
   }),
 );
+
 const matches = await Effect.runPromise(program.pipe(Effect.provide(FitzroyLive)));
-for (const match of matches) {
-  // ...
-}
 ```
 
-Effect Schema validates all external data. A tagged error carries the
-original schema-decode details for an invalid API response.
+An unhandled failure rejects the promise. Effect Schema validates all external
+data. An invalid response fails with a `ValidationError`, whose `issues` list
+gives the path and message of each problem. An `OutOfRangeError` can carry a
+`suggestion` that names a source with coverage.
 
 Successful results can still be incomplete. Check `failedMatchIds`,
 `failedTeams`, or `failedRounds` before publishing derived data. Check squad
@@ -543,7 +560,7 @@ the current validated lineup snapshot.
 
 The `round` column contains a long label such as `Round 1` or `Grand Final`.
 The `round_abbreviation` column contains AFL short codes from `OR` through
-`GF`. Pre-2020 AFLM data can also use `EF` and `QF`. Finals round names
+`GF`. AFLM data before 2015 also uses `EF` and `QF`. Finals round names
 without a mapped short form fall back to `F<round_number>`, such as `F25` for
 the AFLM 2026 `Wildcard Finals`.
 
@@ -666,7 +683,7 @@ continue for unlocked matches after their round starts, including the final
 ### Coverage Contract
 
 Release 3.4.0 extended the existing `schema` tool with a typed
-`database.coverage_contract` (version 1). Static expectations identify source,
+`database.coverage_contract`, now at version 4. Static expectations identify source,
 review date, range, and expected availability without reading D1. An optional
 `includeObserved: true` request must name exactly one `competition` and `season`.
 It overlays bounded measurements for stats and weather (`rows`), PAV
@@ -689,7 +706,8 @@ still exposed three MCP tools. Release 3.7.0 removed `tools`, leaving two.
   aliases, for example Domain Stadium to Subiaco. Join weather through the
   canonical venue).
 - The `players` table contains master data and external identifiers.
-- The `seasons` table has a unique `(competition_id, year)` key.
+- The `seasons` table has a unique `(competition_id, season_key)` key. AFLW 2022
+  has two rows with the same `year`.
   From AFL-MCP 5.1.0, `is_complete` is 1 when a season has matches and every
   match is `Complete` or `Cancelled`. Scores no longer decide it. AFLM 2015,
   VFL 2021 and VFLW 2021 each contain a cancelled match and now read as
@@ -780,9 +798,10 @@ starts late still runs the hourly statistics, coaching and weather work.
 
 The top-of-hour pipeline also runs a weather stage. It refreshes seven-day
 forecasts daily and match-day forecasts hourly. It writes a fast observation
-after each match and upgrades the provenance to ERA5 after six days. Each pass
-permits 25 fetches and records failures in `sync_log`. A local script performed
-the initial historical weather backfill.
+after each match and upgrades the provenance to ERA5 after six days. Each of
+those three queries permits 25 fetches in a pass, so a pass can make up to 75.
+Failures go to `sync_log`. A local script performed the initial historical
+weather backfill.
 
 From AFL-MCP 5.1.0, a failed forecast fetch retries after one hour, then after
 2, 4, 8, 16 and 24 hours. A failed observation still retries daily and
@@ -791,10 +810,10 @@ becomes unavailable after three retries.
 `POST /mcp/admin/backfill` exposes the backfill operation. It accepts either
 `competitions`, `fromYear` and `toYear`, or one exact `competition` and
 `season`, plus `skipShouldRunNow`. Requests containing the retired `skipPav`
-fail validation. A range can cover no more than 30 years. From AFL-MCP
-6.1.0, both request forms accept `fixturesOnly`. The upper bound also
-extends to next year's upcoming season (the current Melbourne year plus
-one).
+fail validation. A range can cover no more than 30 years.
+
+From AFL-MCP 6.1.0, both forms accept next year's season. Both also accept
+`fixturesOnly`, which refreshes fixtures without statistics, lineups or weather.
 
 `GET /mcp/health` reports staleness for monitoring. Release 3.4.0 also added the
 annual, dry-run-first `POST /mcp/admin/backfill-brownlow` operation and
@@ -923,7 +942,9 @@ separately. Performance alerts do not fail the deployment health check.
 After Monday 22:00 UTC, the Worker scores captures selected at each match's lock.
 It preserves the issued winner, precision, and model identity. Reports retain
 the result and field observations used for scoring. Failed collection retries
-hourly, and the previous successful report remains available with staleness.
+hourly, and the previous successful report remains available with staleness. A
+retry that finds nothing new updates the observation time of the previous report
+and stores no copy.
 
 Reports include winner accuracy, draws, MAE, log loss, and Brier score.
 They retain field ranking, the close-band diagnostic, and paired comparison
@@ -936,17 +957,15 @@ It has no D1 credentials, runs no model, and makes no commits to main.
 
 ### Deployment and Recovery
 
-Apply the additive AFL-MCP migrations before enabling the new publisher.
-Refresh upcoming fixtures and lineups, configure `ADMIN_TOKEN`, and record
-activation before deploying the pinned artefact through the existing GitOps
-process. Verify both competitions, captures, feed identities, locked matches,
-and the first retained report before launch.
+Merging to `main` deploys Tipper, then reads `/health`. AFL-MCP owns the shared
+schema, so deploy its migration before a Tipper change that reads it. The
+`ADMIN_TOKEN` secret lives on the Worker, and a deploy never needs its value.
 
-Keep old artefacts and the additive schema for recovery. Once the publisher is
-active, recovery must use a version that understands its locks and records.
-Do not restore the legacy direct writer. Squiggle ingestion agreement and
-end-to-end acceptance remain launch dependencies. Contact and submission
-require separate authorization.
+Keep the schema additive. To roll back, revert the merge. Recovery must use a
+version that understands the recorded locks and captures. Do not restore the
+legacy direct writer. Squiggle ingestion agreement and end-to-end acceptance
+remain open before the competition launch. Contact and submission require
+separate authorization.
 
 ## footyBot: Discord Consumer
 
@@ -956,24 +975,21 @@ consumes the rest of the ecosystem two ways:
 - The `/ask <question>` command uses a manual MCP tool-use loop against
   `https://afl.jackemcpherson.com/mcp`. It routes the question through the
   configured LLM. Production runs `LLM_PROVIDER="gemini"`, which selects
-  Gemini 4 Hydrogen (`google/gemini-4-hydrogen`) through the Cloudflare
-  Workers AI binding, billed through Cloudflare with no provider key. The
-  same selection drives round-post editorials. `LLM_PROVIDER="anthropic"`
-  (the default when the variable is unset) selects `claude-sonnet-5-5`, and
-  `LLM_PROVIDER="openai"` selects GPT-6 Luna (`openai/gpt-6-luna`). Both are
-  now explicit rollback options.
-  All LLM traffic is proxied through Cloudflare AI Gateway (and, for the
-  Gemini and OpenAI providers, the Workers AI binding) with Authenticated
-  Gateway enabled. A stored key bills Anthropic usage to Claude Console
-  credits, and Unified Billing covers the other providers. A `/help` command
-  posts usage examples and no longer names a model.
+  Gemini 4 Hydrogen (`google/gemini-4-hydrogen`). The same model writes the round
+  editorials. `LLM_PROVIDER="anthropic"` selects `claude-sonnet-5-5`, and
+  `LLM_PROVIDER="openai"` selects GPT-6 Luna (`openai/gpt-6-luna`), as explicit
+  rollback options. An unset `LLM_PROVIDER` selects Anthropic.
+  All LLM traffic goes through Cloudflare AI Gateway with Authenticated Gateway
+  enabled. Gemini and OpenAI also use the Workers AI binding, and Unified Billing
+  covers them. A stored key bills Anthropic usage to Claude Console credits. A
+  `/help` command posts usage examples.
 - One per-minute cron starts durable Cloudflare Workflows.
   - One Live Match-Day Workflow polls the competitions in the day's fixture
     with round-scoped fetches. It posts QT, HT, 3QT, and FT scoreboards in
     channel order. Five consecutive failed polls raise an ops alert. The
     workflow then errors so the cron restarts it with a fresh engine context.
-  - Separate Round Preview and Round Review Workflows retry within their
-    Melbourne-time publication windows.
+  - One Round Publication Workflow class runs separate Preview and Review
+    instances. Each retries within its Melbourne-time publication window.
 
 Each Round Publication contains exactly two messages. An authoritative factual
 post comes first, followed by an AI-written editorial post.
@@ -1013,7 +1029,7 @@ The following sections describe the four supported competitions.
 
 AFL Men's (AFLM) has 18 teams. Its season runs from March to September.
 
-Each season has 23 home-and-away rounds and a Finals series.
+Since 2023, each team plays 23 home-and-away matches before the finals series.
 
 ### AFLM Opening Round
 
@@ -1031,8 +1047,12 @@ than nine games.
 
 ### AFLM Finals Labels
 
-Seasons before 2020 used `Qualifying` and `Elimination` Final. Seasons from 2020
-use `Finals Week 1`.
+In AFL-MCP, AFLM seasons before 2015 open their finals with `Qualifying Final`
+and `Elimination Final`. Seasons from 2015 to 2025 use `Finals Week 1`.
+
+From 2026, the finals open with `Wildcard Finals`, then
+`Qualifying & Elimination Finals`. AFLW also uses
+`Qualifying & Elimination Finals` from 2026, without a wildcard round.
 
 ### AFL Women's
 
@@ -1044,7 +1064,8 @@ VFL is a second-tier men's competition with AFLM-affiliated reserves and
 standalone clubs. Examples include Carlton, Collingwood, Box Hill Hawks, Casey
 Demons, and Werribee Tigers.
 
-The competition includes a `Wildcard` round before finals.
+From 2023 to 2025, AFL-MCP stores a `Wildcard` round before the finals. From
+2026, that round is part of the finals as `Wildcard Finals`.
 
 ### VFLW
 
@@ -1208,7 +1229,7 @@ schema and reference seeds, including venue coordinates and canonical aliases.
 Existing databases retain their rows and IDs and skip the adopted baseline.
 CI checks schema parity and both real D1 migration paths.
 
-fitzroy 5.0.0 has npm provenance and verified package contents. Its release
+Each fitzroy release has npm provenance and verified package contents. It
 includes Linux x64, Linux ARM64 and macOS ARM64 binaries. AFL-MCP deployment
 verification covers the pinned Worker, required bindings, cron, health,
 production schema parity, integrity counts and native coaching reads.
