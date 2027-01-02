@@ -683,9 +683,10 @@ continue for unlocked matches after their round starts, including the final
 ### Coverage Contract
 
 Release 3.4.0 extended the existing `schema` tool with a typed
-`database.coverage_contract`, now at version 4. Static expectations identify source,
-review date, range, and expected availability without reading D1. An optional
-`includeObserved: true` request must name exactly one `competition` and `season`.
+`database.coverage_contract`, now at version 4. Static expectations identify
+source, review date, range, and expected availability without reading D1. An
+optional `includeObserved: true` request must name exactly one `competition` and
+`season`.
 It overlays bounded measurements for stats and weather (`rows`), PAV
 (`table_rows`), and lineup match coverage (`match_presence`). Expectations and
 observations remain distinct, and zero measured rows do not prove absence.
@@ -975,14 +976,14 @@ consumes the rest of the ecosystem two ways:
 - The `/ask <question>` command uses a manual MCP tool-use loop against
   `https://afl.jackemcpherson.com/mcp`. It routes the question through the
   configured LLM. Production runs `LLM_PROVIDER="gemini"`, which selects
-  Gemini 4 Hydrogen (`google/gemini-4-hydrogen`). The same model writes the round
-  editorials. `LLM_PROVIDER="anthropic"` selects `claude-sonnet-5-5`, and
+  Gemini 4 Hydrogen (`google/gemini-4-hydrogen`). The same model writes the
+  round editorials. `LLM_PROVIDER="anthropic"` selects `claude-sonnet-5-5`, and
   `LLM_PROVIDER="openai"` selects GPT-6 Luna (`openai/gpt-6-luna`), as explicit
   rollback options. An unset `LLM_PROVIDER` selects Anthropic.
   All LLM traffic goes through Cloudflare AI Gateway with Authenticated Gateway
-  enabled. Gemini and OpenAI also use the Workers AI binding, and Unified Billing
-  covers them. A stored key bills Anthropic usage to Claude Console credits. A
-  `/help` command posts usage examples.
+  enabled. Gemini and OpenAI also use the Workers AI binding, and Unified
+  Billing covers them. A stored key bills Anthropic usage to Claude Console
+  credits. A `/help` command posts usage examples.
 - One per-minute cron starts durable Cloudflare Workflows.
   - One Live Match-Day Workflow polls the competitions in the day's fixture
     with round-scoped fetches. It posts QT, HT, 3QT, and FT scoreboards in
@@ -1094,113 +1095,39 @@ during ingest (for example `Brisbane Bears` to `Brisbane Lions`, `Footscray` to
 
 ## TypeScript Conventions
 
-All AFL data projects follow a shared style guide. Key rules:
+The [TypeScript style guide](https://jackemcpherson.com/docs/typescript-style-guide.md)
+sets the standard for these projects. fitzroy, AFL-MCP and Tipper follow it.
+footyBot and rds-js still use Biome, and footyBot validates with Zod and returns
+`Result<T, E>`. Key rules:
 
-### Tooling
-
-Use Bun for package management and script execution. Use Biome for linting and
-formatting. Use Vitest for tests and tsc for type checking. Run all scripts with
-`bun run <name>`.
-
-### TypeScript Configuration
-
-Use `strict: true`, `noUncheckedIndexedAccess: true`,
-`exactOptionalPropertyTypes: true`, `noUnusedLocals: true`,
-`noUnusedParameters: true`. Target ES2022 with bundler module resolution.
-
-### Biome Rules
-
-Use `noExplicitAny: error`. Use `unknown` and narrow with Zod. Set
-`noDefaultExport: error`, except for Worker entry points and `*.config.ts`. Set
-`useConst: error`. Use two-space indentation, a 100-character line width, and
-organised imports.
-
-### Patterns
-
-Validate external data with Zod at boundaries. Trust types
-internally. Use `Result<T, E>` for expected failures. Prefer functional
-transforms (`.filter().map().sort()`) over mutation. Use `Promise.all` for
-concurrent fetches. Types first: define domain types before implementation.
-
-Do not use `enum`. Use union types, such as
-`type RoundType = "HomeAndAway" | "Finals"`. Do not use `any`. Use `unknown` and
-narrow the value. Use only Web Standard APIs in library code, such as `fetch`,
-`Request`, `Response`, `URL`, and `crypto`. Do not use Bun-specific or
-Node.js-specific APIs.
-
-### Naming
-
-Use camelCase for variables and functions, PascalCase for types and interfaces,
-SCREAMING_SNAKE for true constants, kebab-case for file names. Abbreviations as
-words: `AflApi` not `AFLApi`.
-
-For the complete conventions, read
-<https://jackemcpherson.com/docs/typescript-style-guide.md>.
+- Use Vite+ (`vp`) for checks, builds and tests. It runs Oxlint, Oxfmt and
+  Vitest. Use `tsc` for type checking.
+- Use Bun for package management and scripts. fitzroy uses pnpm.
+- Use strict TypeScript with `noUncheckedIndexedAccess` and
+  `exactOptionalPropertyTypes`.
+- Validate external data with `effect/Schema` at boundaries. Trust types
+  internally.
+- Use `Schema.TaggedError` for expected failures.
+- Define schemas and types first. Keep transforms pure.
+- Do not use `enum` or `any`. Use union types, such as
+  `type RoundType = "HomeAndAway" | "Finals"`.
+- Use only Web Standard APIs in library code, such as `fetch`, `Request`,
+  `Response`, `URL`, and `crypto`.
+- Write abbreviations as words, such as `AflApi`. Use kebab-case for file names.
 
 ## Starting a New Project
 
 ```bash
-# Scaffold
 mkdir my-afl-project && cd my-afl-project
 bun init -y
-bun add fitzroy zod
-bun add -d @biomejs/biome typescript vitest
-
-# Initialise tooling
-bunx @biomejs/biome init
+bun add --exact fitzroy effect
+bun add --exact -d vite-plus vitest @effect/vitest typescript @types/bun
 ```
 
-Set up `tsconfig.json`:
-
-```jsonc
-{
-  "compilerOptions": {
-    "strict": true,
-    "target": "ES2022",
-    "module": "ES2022",
-    "moduleResolution": "bundler",
-    "noUncheckedIndexedAccess": true,
-    "noUnusedLocals": true,
-    "noUnusedParameters": true,
-    "exactOptionalPropertyTypes": true,
-    "forceConsistentCasingInFileNames": true,
-    "skipLibCheck": true
-  }
-}
-```
-
-Add scripts to `package.json`:
-
-```json
-{
-  "scripts": {
-    "dev": "bun run src/index.ts",
-    "test": "vitest",
-    "check": "biome check .",
-    "format": "biome format --write .",
-    "typecheck": "tsc --noEmit"
-  }
-}
-```
-
-Recommended project structure:
-
-```text
-src/
-  types.ts        # Domain types: define first
-  index.ts        # Entry point
-  lib/            # Shared utilities
-  transforms/     # Pure data transformations
-test/
-  fixtures/       # Snapshot data for tests
-biome.json
-tsconfig.json
-package.json
-```
-
-For Cloudflare Workers projects, add `hono` (web framework), `drizzle-orm`
-(database ORM), and `wrangler` (dev server + deploy CLI). See the full style
-guide for Hono routing, Drizzle schema, and Workers deployment patterns.
+Then copy the compiler, Vite+ and package script settings from the
+[style guide](https://jackemcpherson.com/docs/typescript-style-guide.md). It also
+covers project structure, Hono routing, Drizzle schemas and Alchemy deployment
+for Cloudflare Workers.
 
 ## Match Coaching Release
 
